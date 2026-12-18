@@ -1,28 +1,26 @@
-name: Build Rust & libsingbox
+name: Build Rust
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
-  workflow_dispatch: # 支持在 Actions 页面手动点击运行
+  workflow_dispatch:
 
 permissions:
-  contents: write # 允许自动创建 Release 并上传产物
+  contents: write
 
 jobs:
   build:
-    name: Build (${{ matrix.arch }})
+    name: Build Rust (${{ matrix.arch }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
-            go_arch: amd64
             rust_target: x86_64-unknown-linux-gnu
             cc: gcc
           - arch: arm64
-            go_arch: arm64
             rust_target: aarch64-unknown-linux-gnu
             cc: aarch64-linux-gnu-gcc
 
@@ -30,30 +28,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install cross-compilation toolchain (arm64)
+      - name: Install cross linker (arm64)
         if: matrix.arch == 'arm64'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.23" # 根据 sing-box 1.13.x 要求可调至最新稳定版
-
-      - name: Build libsingbox.so
-        working-directory: ./capi
-        env:
-          CGO_ENABLED: "1"
-          GOOS: linux
-          GOARCH: ${{ matrix.go_arch }}
-          CC: ${{ matrix.cc }}
-        run: |
-          go build \
-            -tags "with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_reality_server,with_clash_api" \
-            -buildmode=c-shared \
-            -ldflags="-s -w" \
-            -o ../dist/libsingbox-${{ matrix.arch }}.so .
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -69,21 +48,17 @@ jobs:
         working-directory: ./rust
         run: |
           cargo build --release --target ${{ matrix.rust_target }}
-          cp target/${{ matrix.rust_target }}/release/sbx-native-rust ../dist/sbx-native-${{ matrix.arch }}
-          # 这里的 sbx-native-rust 需改成你 Cargo.toml 里的 package name
-
-      - name: Package artifacts
-        run: |
-          tar -czf sbx-native-linux-${{ matrix.arch }}.tar.gz -C dist .
+          mkdir -p ../dist
+          cp target/${{ matrix.rust_target }}/release/sbx-native-rust ../dist/sbx-native-linux-${{ matrix.arch }}
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: sbx-native-linux-${{ matrix.arch }}
-          path: sbx-native-linux-${{ matrix.arch }}.tar.gz
+          path: dist/sbx-native-linux-${{ matrix.arch }}
 
       - name: Release on Tag
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: sbx-native-linux-${{ matrix.arch }}.tar.gz
+          files: dist/sbx-native-linux-${{ matrix.arch }}
