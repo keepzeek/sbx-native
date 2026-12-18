@@ -403,6 +403,75 @@ fn generate_sub(cfg: &Config, host_ip: &str, argo_domain: &str, pub_key: &str) -
     sub_b64
 }
 
+async fn upload_sub(client: &reqwest::Client, cfg: &Config, sub_b64: &str, host_ip: &str) {
+    if cfg.upload_url.is_empty() {
+        return;
+    }
+
+    let payload = json!({
+        "name": if cfg.name.is_empty() { "sbx" } else { cfg.name.as_str() },
+        "ip": host_ip,
+        "sub": sub_b64,
+    });
+
+    let res = client
+        .post(&cfg.upload_url)
+        .timeout(Duration::from_secs(15))
+        .json(&payload)
+        .send()
+        .await;
+
+    match res {
+        Ok(resp) if resp.status().is_success() => {
+            log_msg(
+                cfg.show_log,
+                &format!("Uploaded subscription to {}", cfg.upload_url),
+            );
+        }
+        Ok(resp) => {
+            eprintln!(
+                "Warning: upload_url returned status {} for {}",
+                resp.status(),
+                cfg.upload_url
+            );
+        }
+        Err(e) => {
+            eprintln!("Warning: failed to upload subscription: {}", e);
+        }
+    }
+}
+
+fn spawn_keepalive_task(client: reqwest::Client, cfg: Config) {
+    if !cfg.auto_access || cfg.project_url.is_empty() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(300));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            ticker.tick().await;
+            match client
+                .get(&cfg.project_url)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    log_msg(
+                        cfg.show_log,
+                        &format!("AUTO_ACCESS ping {} -> {}", cfg.project_url, resp.status()),
+                    );
+                }
+                Err(e) => {
+                    eprintln!("AUTO_ACCESS ping failed ({}): {}", cfg.project_url, e);
+                }
+            }
+        }
+    });
+}
+
 async fn get_sub(State(sub_path): State<Arc<PathBuf>>) -> (StatusCode, String) {
     match fs::read_to_string(sub_path.as_ref()) {
         Ok(content) => (StatusCode::OK, content),
@@ -420,4 +489,106 @@ async fn fetch_host_ip(client: &reqwest::Client) -> String {
 #[tokio::main]
 async fn main() {
     let cfg = Config::from_env();
-    let _
+    let _ = fs::create_dir_all(&cfg.file_path);
+    let _ = cfg.yt_warpout;
+
+    let client = reqwest::Client::new();
+    let host_ip = fetch_host_ip(&client).await.trim().to_string();
+
+    let (priv_key, pub_key) = load_or_gen_keypair(&cfg.file_path);
+    let (cert_path, key_path) = ensure_tls_cert(&cfg.file_path);
+
+    let sb_cfg = build_singbox_config(&cfg, &priv_key, &cert_path, &key_path);
+    let sb_cfg_path = cfg.file_path.join("config.json");
+    let _ = fs::write(&sb_cfg_path, serde_json::to_string_pretty(&sb_cfg).unwrap());
+
+    if let Ok(sbx_so) = download_so(&client, &cfg.file_path, "sbx.so", cfg.show_log).await {
+        spawn_native_start(
+            sbx_so,
+            "StartSingBox",
+            sb_cfg_path.to_string_lossy().to_string(),
+            cfg.show_log,
+        );
+    }
+
+    let mut argo_domain = String::new();
+    if !cfg.disable_argo {
+        if let Ok(bot_so) = download_so(&client, &cfg.file_path, "bot.so", cfg.show_log).await {
+            let boot_log = cfg.file_path.join("boot.log");
+            let bot_arg = if !cfg.argo_auth.is_empty() && !cfg.argo_auth.contains("TunnelSecret") {
+                format!(
+                    "tunnel --no-autoupdate --edge-ip-version auto run --token {}",
+                    cfg.argo_auth
+                )
+            } else {
+                format!(
+                    "tunnel --no-autoupdate --edge-ip-version auto --logfile {} --url http://localhost:{}",
+                    boot_log.to_string_lossy(),
+                    cfg.argo_port
+                )
+            };
+            spawn_native_start(bot_so, "StartCloudflared", bot_arg, cfg.show_log);
+            argo_domain = extract_argo_domain(&cfg);
+        }
+    }
+
+    if !cfg.nezha_server.is_empty() && !cfg.nezha_key.is_empty() {
+        let is_v1 = cfg.nezha_port.is_empty();
+        let so_name = if is_v1 { "v1.so" } else { "agent.so" };
+        if let Ok(nz_so) = download_so(&client, &cfg.file_path, so_name, cfg.show_log).await {
+            let arg = if is_v1 {
+                let yaml = format!(
+                    "client_secret: {}\nserver: {}\ntls: true\n",
+                    cfg.nezha_key, cfg.nezha_server
+                );
+                let yaml_path = cfg.file_path.join("config.yaml");
+                let _ = fs::write(&yaml_path, yaml);
+                yaml_path.to_string_lossy().to_string()
+            } else {
+                format!(
+                    "-s {}:{} -p {}",
+                    cfg.nezha_server, cfg.nezha_port, cfg.nezha_key
+                )
+            };
+            spawn_native_start(nz_so, "StartNezhaAgent", arg, cfg.show_log);
+        }
+    }
+
+    let sub_b64 = generate_sub(&cfg, &host_ip, &argo_domain, &pub_key);
+    log_msg(
+        cfg.show_log,
+        &format!(
+            "Subscription URL: http://{}:{}/{}",
+            host_ip, cfg.port, cfg.sub_path
+        ),
+    );
+    upload_sub(&client, &cfg, &sub_b64, &host_ip).await;
+
+    spawn_keepalive_task(client.clone(), cfg.clone());
+
+    if !cfg.bot_token.is_empty() && !cfg.chat_id.is_empty() {
+        let mut body = HashMap::new();
+        body.insert("chat_id", cfg.chat_id.clone());
+        body.insert(
+            "text",
+            format!(
+                "Rust Sbx Native Started\nSub: http://{}:{}/{}",
+                host_ip, cfg.port, cfg.sub_path
+            ),
+        );
+        let tg_url = format!("https://api.telegram.org/bot{}/sendMessage", cfg.bot_token);
+        let _ = client.post(tg_url).json(&body).send().await;
+    }
+
+    let sub_file = Arc::new(cfg.file_path.join("sub.txt"));
+    let route_path = format!("/{}", cfg.sub_path);
+    let app = Router::new()
+        .route("/", get(|| async { "Hello World!" }))
+        .route(&route_path, get(get_sub))
+        .with_state(sub_file);
+
+    let addr = format!("0.0.0.0:{}", cfg.port);
+    log_msg(cfg.show_log, &format!("Listening on {}", addr));
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
